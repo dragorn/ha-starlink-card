@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en" data-mode="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Starlink Health card test page</title>
+<style>
+:root{color-scheme:dark;--page:#171717;--card-background-color:#202124;--border:#2a2b2e;--primary-text-color:#f2f2f2;--secondary-text-color:#a6a6a6;--divider-color:#34363a;
+--primary-color:#03a9f4;--accent-color:#ff9800;--success-color:#43a047;--warning-color:#ffa600;--error-color:#db4437}
+:root[data-mode=light]{color-scheme:light;--page:#f2f3f5;--card-background-color:#fff;--border:#dfe1e5;--primary-text-color:#191919;--secondary-text-color:#666;--divider-color:#e0e2e6}
+*{box-sizing:border-box}
+body{margin:0;padding:20px;background:var(--page);color:var(--primary-text-color);font:14px/1.4 Roboto,system-ui,-apple-system,"Segoe UI",sans-serif}
+.bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;max-width:1400px;margin:0 auto 16px;color:var(--secondary-text-color)}
+.bar div{display:flex;gap:8px}
+button{font:inherit;color:inherit;background:var(--card-background-color);border:1px solid var(--border);border-radius:8px;padding:6px 12px;cursor:pointer}
+#cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:20px;max-width:1400px;margin:auto;align-items:start}
+section{min-width:0}
+.case{margin:0 0 6px;color:var(--secondary-text-color)}.case b{color:var(--primary-text-color);font-weight:500}.case span{display:block}
+.bad{color:#ff4658}
+</style></head><body>
+<div class="bar"><span>Test page with made-up data. It loads the real card; nothing here talks to Home Assistant. <b id="sum"></b></span><div><button id="mode">Light</button><button id="all">Expand all</button></div></div>
+<div id="cols"></div>
+<script>
+customElements.define('ha-card', class extends HTMLElement { connectedCallback() { this.style.cssText = 'display:block;box-sizing:border-box;background:var(--card-background-color);border:1px solid var(--border);border-radius:12px'; } });
+customElements.define('ha-icon', class extends HTMLElement { connectedCallback() { this.textContent = '★'; } });
+</script>
+<script src="dist/ha-starlink-card.js"></script>
+<script>
+const HOUR = 3600, MIN = 60, NOW = Date.now() / 1000;
+const iso = t => new Date(t * 1000).toISOString();
+const OLD = {
+  binary_sensor: ['connection', 'currently_obstructed', 'power_save_idle', 'motors_stuck', 'thermal_throttle', 'mast_near_vertical', 'slow_ethernet', 'unexpected_location', 'update', 'roaming', 'heating'],
+  sensor: ['ping', 'ping_drop_rate', 'downlink_throughput', 'uplink_throughput', 'power', 'energy', 'download', 'upload', 'last_boot_time'],
+  switch: ['stowed', 'sleep_schedule'],
+};
+const NEW = {
+  binary_sensor: [...OLD.binary_sensor, 'thermal_shutdown', 'power_supply_thermal_throttle', 'lower_signal_than_predicted'],
+  sensor: [...OLD.sensor, 'connection_state', 'obstruction', 'gps_satellites'], switch: OLD.switch,
+};
+const VALUES = {ping: '38', ping_drop_rate: '0', downlink_throughput: '84.2', uplink_throughput: '9.1', power: '61.4', energy: '120.5', download: '4120', upload: '310', obstruction: '0.21', gps_satellites: '14', signal_quality: '96', azimuth: '12.4', elevation: '64.2'};
+const STATES = {connected: 'connected', obstructed: 'connected', disconnected: 'no_sats', stowed: 'stowed', sleeping: 'sleeping'};
+
+function random(seed) { return () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296; }
+
+/* One made-up dish.  periods: [hours ago, length in seconds, status, connection state]. */
+function world(o) {
+  const hours = o.hours || 24, start = NOW - (o.kept || hours) * HOUR, keys = o.old ? OLD : NEW, r = random(o.seed || 7), delay = ms => new Promise(done => setTimeout(done, ms));
+  const periods = (o.periods || []).map(([h, length, status, state]) => ({from: NOW - h * HOUR, to: NOW - h * HOUR + length, status, state})).sort((a, b) => a.from - b.from);
+  const at = t => periods.find(p => p.from <= t && p.to > t) || {status: 'connected'};
+  const value = (key, t) => {
+    const p = at(t), s = p.status;
+    if (s === 'nodata') return 'unavailable';
+    if (key === 'connection') return s === 'connected' || s === 'obstructed' ? 'on' : 'off';
+    if (key === 'connection_state') return p.state || STATES[s];
+    if (key === 'stowed') return s === 'stowed' ? 'on' : 'off';
+    if (key === 'power_save_idle') return s === 'sleeping' ? 'on' : 'off';
+    if (key === 'currently_obstructed') return s === 'obstructed' || p.state === 'obstructed' ? 'on' : 'off';
+    if (key === 'last_boot_time') return iso(o.jitter ? NOW - 20 * 24 * HOUR + (t % 7) : o.restart && t >= NOW - o.restart * HOUR ? NOW - o.restart * HOUR : NOW - 12 * 24 * HOUR);
+    if (key in VALUES) return String((o.values || {})[key] ?? VALUES[key]);
+    return (o.on || []).includes(key) ? 'on' : 'off';
+  };
+  const entities = {}, states = {}, uid = {}, devices = {};
+  const last = periods.find(p => p.to >= NOW - 0.001), changed = last ? last.from : NOW - 5 * HOUR;
+  (o.dishes || ['dish']).forEach((device, n) => {
+    devices[device] = {name: 'Starlink'};
+    for (const [domain, list] of Object.entries(keys)) for (const key of [...list, ...(domain === 'sensor' ? o.extra || [] : [])]) {
+      if ((o.without || []).includes(key)) continue;
+      /* Names that don't match the keys, as after renaming. */
+      const id = domain + '.x' + n + '_' + [...key].reverse().join('');
+      entities[id] = {entity_id: id, platform: 'starlink', device_id: device};
+      uid[id] = 'ut-made-up-' + n + '_' + key;
+      states[id] = {entity_id: id, state: value(key, NOW - 0.002), last_changed: iso(changed), attributes: key === 'power' ? {unit_of_measurement: 'W'} : {}};
+    }
+  });
+  const keyOf = id => uid[id].split('_').slice(1).join('_');
+  const fail = async what => { await delay(20); if (o.fail === what || o.fail === 'both') throw {message: 'made-up error'}; if (o.fail === 'never') await new Promise(() => {}); };
+  const callWS = async msg => {
+    if (msg.type === 'config/entity_registry/get_entries') return Object.fromEntries(msg.entity_ids.map(id => [id, {unique_id: uid[id]}]));
+    if (msg.type === 'history/history_during_period') {
+      await fail('history');
+      const from = Math.max(start, Date.parse(msg.start_time) / 1000), times = [from, ...periods.flatMap(p => [p.from, p.to]).filter(t => t > from && t < NOW)];
+      if (o.restart) times.push(NOW - o.restart * HOUR);
+      if (o.jitter) for (let t = from; t < NOW; t += 600) times.push(t);
+      times.sort((a, b) => a - b);
+      return Object.fromEntries(msg.entity_ids.map((id, i) => {
+        const rows = [];
+        /* Entities of one poll change some milliseconds apart. */
+        for (const t of times) { const s = value(keyOf(id), t + 0.0005); if (rows[rows.length - 1]?.s !== s) rows.push({s, lu: t + i * 0.004}); }
+        return [id, rows];
+      }));
+    }
+    if (msg.type === 'recorder/statistics_during_period') {
+      await fail('statistics');
+      const step = msg.period === 'hour' ? HOUR : 300, from = Math.floor(Math.max(start, Date.parse(msg.start_time) / 1000) / step) * step;
+      return Object.fromEntries(msg.statistic_ids.map(id => {
+        const key = keyOf(id), rows = [];
+        for (let t = from; t + step <= NOW; t += step) {
+          const h = new Date(t * 1000).getHours(), busy = (h >= 18 || h < 1 ? 1 : h >= 8 ? 0.45 : 0.1) * (0.5 + r()), whole = periods.find(p => p.from <= t && p.to >= t + step && p.status !== 'obstructed'), part = periods.find(p => p.from < t + step && p.to > t && p.status === 'disconnected');
+          if (whole?.status === 'nodata') continue;
+          const late = o.slow && t > NOW - o.slow * HOUR;
+          let mean = {ping: (late && o.ping || 33) + r() * 5, ping_drop_rate: (late && o.drops || 0.06) + r() * 0.08, downlink_throughput: busy * 130, uplink_throughput: busy * 11, power: 54 + busy * 18}[key];
+          if (key === 'ping_drop_rate' && part) mean = 100 * (Math.min(t + step, part.to) - Math.max(t, part.from)) / step;
+          if (whole) mean = {ping: 0, ping_drop_rate: 100, power: 40}[key] ?? 0;
+          const change = {download: busy * 0.6, upload: busy * 0.04, energy: 0.0052}[key] * step / 300;
+          rows.push({start: t * 1000, end: (t + step) * 1000, ...(msg.types.includes('change') ? {change} : {mean, min: mean * 0.6, max: mean * 1.7})});
+        }
+        return [id, rows];
+      }));
+    }
+    throw new Error('unexpected request ' + msg.type);
+  };
+  return {entities, states, devices, locale: {language: 'en'}, callWS};
+}
+const DAY = [[17.3, 160, 'disconnected'], [9.7, 48, 'obstructed'], [6, 35, 'obstructed'], [5.8, 250, 'disconnected', 'obstructed'], [2.2, 40, 'obstructed']];
+const OK = 'Connection is healthy', WATCH = 'Connection needs watching', BAD = 'Connection problem', UP = {expanded: true};
+/* [name, dish, card options, expected title, text the reason must contain] */
+const CASES = [
+  ['Healthy, 2027.1 entities, outages and a restart earlier', {periods: DAY, restart: 17.25, on: ['update'], extra: ['signal_quality', 'azimuth', 'elevation']}, UP, OK, 'Ping 3'],
+  ['Healthy, 2026.12 entities, slept overnight', {old: true, periods: [[15, 5 * HOUR, 'sleeping'], [4.5, 110, 'disconnected', 'obstructed']]}, UP, OK, 'Ping 3'],
+  ['Disconnected, with a connection state', {periods: [[0.25, 900, 'disconnected']]}, UP, 'Disconnected', 'No satellites for 15 min'],
+  ['Disconnected, 2026.12, only the obstructed flag', {old: true, periods: [[0.1, 360, 'disconnected', 'obstructed']]}, {}, 'Disconnected', 'Obstructed for 6 min'],
+  ['Disconnected, 2026.12, no known reason', {old: true, periods: [[0.1, 360, 'disconnected']]}, {}, 'Disconnected', 'No connection for 6 min'],
+  ['Just reconnected: outage left out of the averages', {periods: [[0.22, 720, 'disconnected']]}, UP, OK, ''],
+  ['Obstructed for a moment, still connected', {periods: [[0.005, 18, 'obstructed']]}, {}, OK, 'Ping'],
+  ['Ping at watch level', {slow: 4, ping: 95}, {}, WATCH, 'Ping is high'],
+  ['Ping at problem level', {slow: 4, ping: 170}, UP, BAD, 'Ping is high'],
+  ['Drops at watch level', {slow: 4, drops: 2}, {}, WATCH, '% of pings dropped'],
+  ['Drops at problem level', {slow: 4, drops: 7}, UP, BAD, '% of pings dropped'],
+  ['Obstruction at watch level', {values: {obstruction: 0.8}}, {}, WATCH, '0.8% of the sky'],
+  ['Obstruction at problem level', {values: {obstruction: 2.5}}, {}, BAD, '2.5% of the sky'],
+  ['Own limits: ping watch from 20 ms', {}, {ping_watch: 20}, WATCH, 'Ping is high'],
+  ...[['motors_stuck', 'Motors stuck', 'Dish problem'], ['thermal_shutdown', 'Shut down because of heat', 'Dish problem'], ['thermal_throttle', 'Slowed down because'], ['power_supply_thermal_throttle', 'Power supply slowed'],
+    ['mast_near_vertical', 'Mast is not vertical'], ['slow_ethernet', 'Slow Ethernet'], ['unexpected_location', 'expected location'], ['lower_signal_than_predicted', 'Signal is lower']]
+    .map(([key, why, title]) => ['Alert: ' + key, {on: [key]}, {}, title || 'Dish needs watching', why]),
+  ['Listed only: update, roaming, heating', {on: ['update', 'roaming', 'heating']}, {expanded: true, show: ['alerts']}, OK, 'Ping'],
+  ['Red dish fault with a yellow connection limit', {on: ['motors_stuck', 'heating'], values: {obstruction: 1.1}}, {}, 'Dish problem', 'Motors stuck. 1.1% of the sky'],
+  ['Stowed, with an active alert', {periods: [[2.5, 2.5 * HOUR, 'stowed']], on: ['motors_stuck']}, UP, 'Dish is stowed', 'unstowed'],
+  ['Sleeping now', {old: true, periods: [[1, HOUR, 'sleeping']]}, {}, 'Dish is sleeping', 'wakes up'],
+  ['Unreachable for over an hour', {periods: [[1.4, 1.4 * HOUR, 'nodata']]}, UP, 'Dish is unreachable', '1 h 24 min'],
+  ['Unreachable for 50 s: grey, then red after 10 s without any update', {periods: [[50 / HOUR, 50, 'nodata']]}, {}, 'No dish data', 'Waiting', 'Dish is unreachable'],
+  ['Connectivity entity disabled', {without: ['connection']}, UP, 'No dish data', 'missing or disabled'],
+  ['Only the connectivity entity', {old: true, without: [...OLD.binary_sensor.slice(1), ...OLD.sensor, ...OLD.switch]}, UP, OK, 'Connected'],
+  ['No dish', {dishes: []}, {}, 'No Starlink dish found', ''],
+  ['Two dishes, none chosen', {dishes: ['a', 'b']}, {}, 'more than one Starlink dish', ''],
+  ['Two dishes, one chosen', {dishes: ['a', 'b']}, {device_id: 'b', name: 'Cabin'}, OK, 'Ping'],
+  ['Chosen dish no longer exists', {}, {device_id: 'gone'}, 'was not found', ''],
+  ['Statistics fail', {fail: 'statistics', periods: DAY}, UP, OK, 'could not be checked'],
+  ['History fails', {fail: 'history'}, UP, OK, 'could not be checked'],
+  ['Still loading', {fail: 'never'}, UP, OK, 'Connected'],
+  ['History shorter than the range', {kept: 8, periods: [[3, 200, 'disconnected']]}, UP, OK, 'Ping'],
+  ...[1, 24, 48, 49, 240].map(hours => ['Range of ' + hours + ' h', {hours, periods: [[hours * 0.6, hours * 12, 'disconnected'], [hours * 0.3, hours * 40, 'disconnected', 'searching']], restart: hours * 0.59}, {expanded: true, history_hours: hours}, OK, 'Ping']),
+  ['Restart time that shifts by seconds: no restart marks', {jitter: true}, {expanded: true, show: ['timeline', 'status']}, OK, 'Ping'],
+  ['Theme colors', {periods: DAY}, {expanded: true, color_scheme: 'theme'}, OK, 'Ping'],
+  ['Color-blind scheme', {periods: DAY}, {expanded: true, color_scheme: 'colorblind'}, OK, 'Ping'],
+  ['Custom colors and icon', {periods: DAY}, {expanded: true, color_scheme: 'custom', color_ping: [255, 0, 255], color_good: '#00cccc', icon_healthy: 'mdi:check'}, OK, 'Ping'],
+  ['Empty show list: header only', {}, {show: []}, OK, 'Ping'],
+];
+
+localStorage.clear();
+const cols = document.getElementById('cols'), cards = [];
+CASES.forEach(([name, dish, options, title, why, later], i) => {
+  const box = document.createElement('section'), card = document.createElement('starlink-health-card');
+  /* Each card remembers its own state on this page. */
+  dish.dishes ??= ['dish' + i];
+  box.innerHTML = '<p class="case"><b></b><span></span></p>';
+  box.querySelector('b').textContent = name;
+  box.querySelector('span').textContent = 'Expect: ' + title + (why ? ' … ' + why : '') + (later ? ', then ' + later : '');
+  card.setConfig(options);
+  box.append(card);
+  cols.append(box);
+  card.hass = world(dish);
+  cards.push({card, box, title, why, later, name});
+});
+/* A quick comparison to help the eye; the charts still have to be looked at. */
+function compare(last) {
+  let bad = 0;
+  for (const c of cards) {
+    const text = c.card.shadowRoot.querySelector('ha-card')?.textContent || '', head = c.card.shadowRoot.querySelector('.verdict')?.textContent;
+    const want = last && c.later || c.title, good = (head === undefined ? text.includes(want) : head === want) && (last && c.later || text.includes(c.why));
+    c.box.querySelector('span').classList.toggle('bad', !good);
+    if (!good) { bad++; console.warn('differs: ' + c.name + ' | ' + text.slice(0, 160)); }
+  }
+  document.getElementById('sum').textContent = (CASES.length - bad) + ' of ' + CASES.length + ' verdicts as expected' + (last ? ', checked again after 12 s.' : '.');
+}
+setTimeout(compare, 1000);
+setTimeout(() => compare(true), 12000);
+document.addEventListener('hass-more-info', e => console.info('more-info ' + e.detail.entityId));
+const all = document.getElementById('all'), mode = document.getElementById('mode');
+all.onclick = () => {
+  const heads = cards.map(c => c.card.shadowRoot.querySelector('.head')).filter(h => h && !h.disabled), open = heads.some(h => h.getAttribute('aria-expanded') !== 'true');
+  heads.forEach(h => { if ((h.getAttribute('aria-expanded') === 'true') !== open) h.click(); });
+  all.textContent = open ? 'Collapse all' : 'Expand all';
+};
+mode.onclick = () => { const light = document.documentElement.dataset.mode !== 'light'; document.documentElement.dataset.mode = light ? 'light' : 'dark'; mode.textContent = light ? 'Dark' : 'Light'; };
+if (location.hash.includes('light')) mode.onclick();
+</script></body></html>
